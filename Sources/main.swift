@@ -2662,7 +2662,7 @@ private final class StatusIndicator: NSObject {
             if isPresenceSuspendedByPolicy, lamp.isPresenceDetectionEnabled != true {
                 presenceSwitch.title = "入座检测·暂停"
                 presenceSwitch.state = .off
-                presenceSwitch.toolTip = "环境光已充足，策略临时停用灯体入座检测避免自动点灯；屏幕休眠时会自动恢复"
+                presenceSwitch.toolTip = "环境光已充足，策略临时停用灯体入座检测避免自动点灯；环境光不足时自动恢复"
             } else {
                 presenceSwitch.title = "入座检测"
                 presenceSwitch.state = lamp.isPresenceDetectionEnabled == true ? .on : .off
@@ -3490,9 +3490,6 @@ private struct ComboPolicyState {
     var smoothedBrightness: Double?
     var ambientBrightSince: Date?
     var ambientDarkSince: Date?
-    /// 环境充足关灯后停用灯体入座检测，防止固件检测到人又立刻点灯形成拉锯；
-    /// 环境回落到不足阈值、App 重新开灯时恢复固件常开。
-    var presencePausedForBrightAmbient = false
 }
 
 private var comboPolicyState = ComboPolicyState()
@@ -3505,6 +3502,17 @@ private func systemIdleSeconds() -> TimeInterval {
 
 private func comboSetting(_ key: String, _ fallback: Int) -> Int {
     return UserDefaults.standard.object(forKey: key) as? Int ?? fallback
+}
+
+/// 扣除灯自身反光后的环境光：灯亮时传感器读数含灯的贡献（实测 65% 时约
+/// +670 lux ≈ 10 lux/%，lampLuxPerPercent 默认取实测值），不扣会导致
+/// 「灯一亮 → 读数变高 → 判环境充足 → 关灯」的反馈振荡。读数缺失返回 nil。
+private func lampCompensatedAmbient(_ raw: Int?) -> Int? {
+    guard let raw else { return nil }
+    let lampContribution = lamp.isPowerOn == true
+        ? Double(comboSetting("lampLuxPerPercent", 10)) * Double(lamp.currentBrightness ?? 0)
+        : 0
+    return max(0, Int((Double(raw) - lampContribution).rounded()))
 }
 
 /// 组合策略：入座/离座决定开关，环境光映射亮度，时段为主 + 环境微调决定色温。
@@ -3575,20 +3583,13 @@ private func runComboPolicy(isAsleep: Bool, displayAmbientProxy: Int?) {
     let ambientOnThreshold = openThreshold ?? 400
     let ambientOffThreshold = closeThresholdValue ?? 450
 
-    // 灯亮时读数包含灯自身贡献（实测 65% 时约 +670 lux ≈ 10 lux/%，
-    // lampLuxPerPercent 默认取实测值），扣掉后才能得到“真实环境光”，
-    // 否则灯一亮就会被判为环境充足而关灯（夜间阈值附近来回振荡）。
-    let lampLuxPerPercent = Double(comboSetting("lampLuxPerPercent", 10))
-    let lampContribution = lamp.isPowerOn == true
-        ? lampLuxPerPercent * Double(lamp.currentBrightness ?? 0)
-        : 0
-    let ambientOnly: Int? = ambient.map { max(0, Int((Double($0) - lampContribution).rounded())) }
+    // 灯亮时读数包含灯自身贡献，扣除后才是「真实环境光」（详见 lampCompensatedAmbient）。
+    let ambientOnly = lampCompensatedAmbient(ambient)
 
-    // 3) 有人在座（分支 1 已用键鼠活动确认）+ 环境充足 → 关灯，并停用灯体
-    //    入座检测：否则固件会在 1-2 秒后检测到人又把灯点亮，与「持续 30 秒
-    //    充足确认 + 45 秒写入冷却」拉锯。不再要求固件 presence event：
-    //    灯由 App 开启或重启继承时没有 off→on 跳变，事件永远不新鲜。
-    //    手动开的灯由 markManualOverride 的 15 分钟保护期负责。
+    // 3) 有人在座（分支 1 已用键鼠活动确认）+ 环境充足 → 关灯。入座检测的
+    //    停用由轮询的环境光判定负责（灯体检测到人会把刚关的灯又点亮）。
+    //    不要求固件 presence event：灯由 App 开启或重启继承时没有 off→on
+    //    跳变，事件永远不新鲜；手动开的灯由 15 分钟手动保护期负责。
     if let ambientOnly, Double(ambientOnly) >= Double(ambientOffThreshold),
        lamp.isPowerOn == true, powerWriteAllowed {
         if comboPolicyState.ambientBrightSince == nil { comboPolicyState.ambientBrightSince = now }
@@ -3596,7 +3597,6 @@ private func runComboPolicy(isAsleep: Bool, displayAmbientProxy: Int?) {
             if lamp.setPower(on: false) {
                 comboPolicyState.lastEnginePowerOffAt = now
                 comboPolicyState.lastPowerWriteAt = now
-                comboPolicyState.presencePausedForBrightAmbient = true
                 log("组合策略：环境 \(ambientOnly) lux ≥ 充足阈值 \(ambientOffThreshold)，持续 30 秒，已关闭 iScreenBar")
             }
             statusIndicator.setComboStatus("组合策略 · 环境充足，已关灯")
@@ -3616,7 +3616,6 @@ private func runComboPolicy(isAsleep: Bool, displayAmbientProxy: Int?) {
                powerWriteAllowed, lamp.setPower(on: true) {
                 comboPolicyState.lastPowerWriteAt = now
                 comboPolicyState.lastEnginePowerOffAt = .distantPast
-                comboPolicyState.presencePausedForBrightAmbient = false
                 log("组合策略：环境 \(ambient) lux ≤ 不足阈值 \(ambientOnThreshold)，已开启 iScreenBar")
             }
         } else {
@@ -3784,12 +3783,15 @@ private func pollDisplayAndLamp() {
         lastKnownLampPower = power
     }
 
-    // 动态管理灯体入座检测：环境不足时固件常开（看视频不动键鼠也能自动点灯、
-    // 离座 180 秒自熄，不再用 Mac 键鼠空闲判离座）；环境充足且 App 已因此关灯
-    // 时停用，避免固件检测到人又立刻点亮、与“持续 30 秒充足才关灯”拉锯。
-    if Date().timeIntervalSince(lastPresenceToggleAt) >= 30 {
-        let requested = !comboPolicyState.presencePausedForBrightAmbient
-        if statusIndicator.updateFirmwarePresence(requested: requested) {
+    // 动态管理灯体入座检测（纯环境光驱动，不依赖关灯/开灯事件，避免状态卡死）：
+    // 环境不足（< 开灯阈值，扣除灯自身反光）时固件常开——人来点灯、离座 180 秒
+    // 自熄、看视频不动键鼠不误判离座；环境充足时停用——固件检测到人会把刚因
+    // 环境充足关掉的灯又点亮。待机与熄屏期间交给相应逻辑，不在此处写入。
+    if displayID != nil, !isAsleep,
+       Date().timeIntervalSince(lastPresenceToggleAt) >= 30 {
+        let presenceRequested = lampCompensatedAmbient(displayAmbientProxy)
+            .map { Double($0) < Double(statusIndicator.ambientOpenThreshold ?? 400) } ?? true
+        if statusIndicator.updateFirmwarePresence(requested: presenceRequested) {
             lastPresenceToggleAt = Date()
         }
     }
