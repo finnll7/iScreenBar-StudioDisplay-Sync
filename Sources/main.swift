@@ -3017,6 +3017,8 @@ private final class LampController {
     private(set) var statusRevision = 0
     private var lastTemperatureValues: (Int, Int)?
     private var lastStatusHex: String?
+    private var lastIAPRecoveryAttempt = Date.distantPast
+    private var iapRecoveryAttempts = 0
 
     var isConnected: Bool { device != nil }
 
@@ -3237,9 +3239,56 @@ private final class LampController {
     private func attachFirstDevice() -> Bool {
         guard let devices = IOHIDManagerCopyDevices(manager) as? Set<IOHIDDevice>,
               let first = devices.first else { return false }
+        // 固件自发崩溃后会以 "iScreenBar IAP"（bootloader）身份重新枚举（同 VID/PID）。
+        // 此时正常协议（report id 1）不可用、按键与灯全失效，且官方 App 只在 OTA 服务器
+        // 推送新固件时才会处理 IAP 设备；必须由主机主动发跳转命令拉回应用固件。
+        if isIAPBootloaderDevice(first) {
+            requestIAPFirmwareRecovery(from: first)
+            return false
+        }
+        if iapRecoveryAttempts > 0 {
+            log("灯体已从 IAP 固件模式自动恢复（尝试 \(iapRecoveryAttempts) 次）")
+            iapRecoveryAttempts = 0
+        }
         device = first
         configureInputCallback(for: first)
         return true
+    }
+
+    private func isIAPBootloaderDevice(_ device: IOHIDDevice) -> Bool {
+        // 正常模式 Product 为 "iScreenBar"，IAP 模式为 "iScreenBar IAP"。
+        // Product 缺失时按正常设备处理，避免误判导致永远拒绝挂载。
+        guard let product = IOHIDDeviceGetProperty(device, "Product" as CFString) as? String else {
+            return false
+        }
+        return product.contains("IAP")
+    }
+
+    private func requestIAPFirmwareRecovery(from device: IOHIDDevice) {
+        // 轮询循环每 2 秒重连一次；节流 5 秒，避免对 bootloader 高频重发跳转命令。
+        let now = Date()
+        guard now.timeIntervalSince(lastIAPRecoveryAttempt) >= 5 else { return }
+        lastIAPRecoveryAttempt = now
+        iapRecoveryAttempts += 1
+
+        // IAP 引导协议（逆向官方 App 所得）：64 字节无 report-id 输出报文，
+        // 帧头 [0x5A, cmd]，cmd 0xA6 = 跳转到应用固件，参数为 4 字节大端应用区基址
+        // 0x08002000。2026-12-05 实测：跳转后亮度/入座/色温等设置不丢失。
+        var report = [UInt8](repeating: 0, count: 64)
+        let jumpCommand: [UInt8] = [0x5A, 0xA6, 0x08, 0x00, 0x20, 0x00]
+        for (index, byte) in jumpCommand.enumerated() { report[index] = byte }
+        let result = report.withUnsafeBytes { bytes in
+            IOHIDDeviceSetReport(device, kIOHIDReportTypeOutput, 0,
+                                 bytes.bindMemory(to: UInt8.self).baseAddress!, report.count)
+        }
+        // 首次与每 12 次（约 1 分钟）记录一次，避免长期无法恢复时刷日志。
+        if iapRecoveryAttempts == 1 || iapRecoveryAttempts % 12 == 0 {
+            if result == kIOReturnSuccess {
+                log("灯体处于 IAP 固件模式（异常崩溃残留），已发送跳转恢复命令（第 \(iapRecoveryAttempts) 次）")
+            } else {
+                log(String(format: "IAP 跳转恢复命令发送失败：0x%08X", result))
+            }
+        }
     }
 }
 
