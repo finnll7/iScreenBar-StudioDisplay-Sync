@@ -3942,8 +3942,12 @@ private func pollDisplayAndLamp() {
     // 动态管理灯体入座检测（纯环境光驱动，不依赖关灯/开灯事件，避免状态卡死）：
     // 环境不足（< 开灯阈值，扣除灯自身反光）时固件常开——人来点灯、离座 180 秒
     // 自熄、看视频不动键鼠不误判离座；环境充足时停用——固件检测到人会把刚因
-    // 环境充足关掉的灯又点亮。待机与熄屏期间交给相应逻辑，不在此处写入。
-    if displayID != nil, !isAsleep,
+    // 环境充足关掉的灯又点亮。熄屏期间也继续运行（传感器实测熄屏中仍在采样）：
+    // 否则白天离座时被停用的入座检测会在熄屏中一直停用，傍晚环境变暗后
+    // 回到座位固件不点灯也不唤醒屏幕（实测 2026-12-06 16:56-18:34 全程停用）。
+    // 熄屏中启用后固件点灯会由熄屏同步的入座唤醒分支接管并点亮屏幕。
+    // 待机（无显示器）期间传感器无读数，不在此处写入。
+    if displayID != nil,
        Date().timeIntervalSince(lastPresenceToggleAt) >= 30 {
         let presenceRequested = lampCompensatedAmbient(displayAmbientProxy)
             .map { Double($0) < Double(statusIndicator.ambientOpenThreshold ?? 400) } ?? true
@@ -4182,15 +4186,23 @@ private func pollDisplayAndLamp() {
         if isAsleep {
             log("检测到 Studio Display 熄屏")
             // 评估上一次入座唤醒是否得到键鼠响应：最后一次键鼠时间不晚于唤醒发起时间，
-            // 说明亮屏期间没人碰过电脑（典型固件误检）；连续 2 次即暂停入座唤醒 15 分钟。
+            // 说明亮屏期间没人碰过电脑。但暗环境下固件点灯是需求行为（环境 < 开灯阈值
+            // 时入座检测常开、人来即亮），人在座但没碰键鼠（看视频/阅读）不应计入
+            // 「无人响应」；只有环境充足时固件点亮才可能是误检（该环境下入座检测本应
+            // 停用）——仅在此场景下计数，连续 2 次暂停入座唤醒 15 分钟。
+            // 实测 2026-12-06 晚间熄屏：人在座未碰键鼠即被计满 2 次暂停，误伤真实回座。
             let rawIdleNow = systemIdleSeconds()
             if rawIdleNow.isFinite, rawIdleNow >= 0,
                Date().addingTimeInterval(-rawIdleNow) <= lastPresenceWakeAt {
-                presenceWakeNoResponse += 1
-                if presenceWakeNoResponse >= 2 {
-                    presenceWakeNoResponse = 0
-                    presenceWakePausedUntil = Date().addingTimeInterval(900)
-                    log("入座唤醒连续 2 次无人响应，15 分钟内暂停入座唤醒")
+                let darkAtWake = (lampCompensatedAmbient(displayAmbientProxy)
+                    ?? 0) < Int(statusIndicator.ambientOpenThreshold ?? 400)
+                if !darkAtWake {
+                    presenceWakeNoResponse += 1
+                    if presenceWakeNoResponse >= 2 {
+                        presenceWakeNoResponse = 0
+                        presenceWakePausedUntil = Date().addingTimeInterval(900)
+                        log("入座唤醒连续 2 次无人响应，15 分钟内暂停入座唤醒")
+                    }
                 }
             } else {
                 presenceWakeNoResponse = 0
