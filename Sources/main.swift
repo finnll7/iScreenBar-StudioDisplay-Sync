@@ -1,5 +1,6 @@
 import AppKit
 import CoreGraphics
+import CoreMediaIO
 import Darwin
 import Foundation
 import IOKit.hid
@@ -691,6 +692,7 @@ private final class StatusIndicator: NSObject {
     private var presenceDelaySeconds = 180
     private var presenceSensitivity = 2
     private let videoModeSwitch = FeatureButton(title: "视频模式", symbol: "video", accentColor: activeControlColor)
+    private let cameraLinkSwitch = FeatureButton(title: "相机联动", symbol: "web.camera", accentColor: activeControlColor)
     private let modeButton = NSButton(title: "我的最爱", target: nil, action: nil)
     private let rotationModeButton = NSButton(title: "竖屏双屏", target: nil, action: nil)
     private var modeCenterWindow: NSWindow?
@@ -722,6 +724,8 @@ private final class StatusIndicator: NSObject {
     private(set) var isBrightnessFollowEnabled: Bool
     private(set) var isDisplayBrightnessLockEnabled: Bool
     private(set) var isPowerSyncEnabled: Bool
+    /// 相机视频联动：有应用占用摄像头时自动开启视频模式，释放后关闭。
+    private(set) var isCameraVideoLinkEnabled: Bool = false
     private(set) var isTimeTemperatureEnabled: Bool
     private(set) var isReadingModeEnabled: Bool
     private(set) var isComboPolicyEnabled: Bool
@@ -817,6 +821,8 @@ private final class StatusIndicator: NSObject {
         isBrightnessFollowEnabled = UserDefaults.standard.bool(forKey: "brightnessFollowEnabled")
         isDisplayBrightnessLockEnabled = UserDefaults.standard.bool(forKey: "displayBrightnessLockEnabled")
         isPowerSyncEnabled = UserDefaults.standard.object(forKey: "powerSyncEnabled") as? Bool ?? true
+        // 相机视频联动默认关（与官方 App 的相机开关默认值一致）。
+        isCameraVideoLinkEnabled = UserDefaults.standard.bool(forKey: "cameraVideoLinkEnabled")
         isTimeTemperatureEnabled = UserDefaults.standard.bool(forKey: "timeTemperatureEnabled")
         isReadingModeEnabled = UserDefaults.standard.bool(forKey: "readingModeEnabled")
         isComboPolicyEnabled = UserDefaults.standard.bool(forKey: "comboPolicyEnabled")
@@ -1369,6 +1375,13 @@ private final class StatusIndicator: NSObject {
             videoModeSwitch.state = requested ? .off : .on
         }
         lamp.requestStatus()
+    }
+
+    @objc private func cameraLinkChanged() {
+        let requested = cameraLinkSwitch.state == .on
+        isCameraVideoLinkEnabled = requested
+        UserDefaults.standard.set(requested, forKey: "cameraVideoLinkEnabled")
+        log(requested ? "已开启相机视频联动：应用占用摄像头时自动切换视频模式" : "已关闭相机视频联动")
     }
 
     @objc private func readingModeChanged() {
@@ -2304,6 +2317,8 @@ private final class StatusIndicator: NSObject {
         presenceSensitivityPopup.action = #selector(presenceSensitivityChanged)
         videoModeSwitch.target = self
         videoModeSwitch.action = #selector(videoModeChanged)
+        cameraLinkSwitch.target = self
+        cameraLinkSwitch.action = #selector(cameraLinkChanged)
         readingModeSwitch.target = self
         readingModeSwitch.action = #selector(readingModeChanged)
         readingModeSwitch.toolTip = "一键应用护眼组合：亮度 70%、色温 4200K、关闭视频模式；关闭时恢复进入前的灯态"
@@ -2406,12 +2421,12 @@ private final class StatusIndicator: NSObject {
             [powerSwitch, autoLightSwitch, presenceSwitch],
             [videoModeSwitch, brightnessFollowSwitch, powerSyncSwitch],
             [timeTemperatureSwitch, displayBrightnessLockSwitch, keepAwakeSwitch],
-            [readingModeSwitch, comboPolicySwitch, NSView()]
+            [readingModeSwitch, comboPolicySwitch, cameraLinkSwitch]
         ])
         featureGrid.rowSpacing = 6
         featureGrid.columnSpacing = 6
         featureGrid.xPlacement = .fill
-        for button in [powerSwitch, autoLightSwitch, presenceSwitch, videoModeSwitch, brightnessFollowSwitch, powerSyncSwitch, timeTemperatureSwitch, displayBrightnessLockSwitch, keepAwakeSwitch, readingModeSwitch, comboPolicySwitch] {
+        for button in [powerSwitch, autoLightSwitch, presenceSwitch, videoModeSwitch, cameraLinkSwitch, brightnessFollowSwitch, powerSyncSwitch, timeTemperatureSwitch, displayBrightnessLockSwitch, keepAwakeSwitch, readingModeSwitch, comboPolicySwitch] {
             button.widthAnchor.constraint(equalToConstant: 100).isActive = true
             button.heightAnchor.constraint(equalToConstant: 40).isActive = true
         }
@@ -2670,6 +2685,7 @@ private final class StatusIndicator: NSObject {
             }
         }
         videoModeSwitch.state = lamp.isVideoModeEnabled == true ? .on : .off
+        cameraLinkSwitch.state = isCameraVideoLinkEnabled ? .on : .off
         brightnessFollowSwitch.state = isBrightnessFollowEnabled ? .on : .off
         brightnessFollowSwitch.isEnabled = !standby && lamp.isConnected && !isComboPolicyEnabled
         displayBrightnessLockSwitch.state = isDisplayBrightnessLockEnabled ? .on : .off
@@ -2720,6 +2736,7 @@ private final class StatusIndicator: NSObject {
         timeTemperatureSwitch.isEnabled = enabled && !isComboPolicyEnabled
         presenceSwitch.isEnabled = enabled && !isAmbientPresenceLockActive && !isScreenSleepPresenceLockActive
         videoModeSwitch.isEnabled = enabled
+        cameraLinkSwitch.isEnabled = enabled
         readingModeSwitch.isEnabled = enabled
         comboPolicySwitch.isEnabled = enabled
         powerSyncSwitch.isEnabled = enabled
@@ -3440,6 +3457,66 @@ private func activeBuiltinDisplayID() -> CGDirectDisplayID? {
     }
 }
 
+/// 用公开 CoreMediaIO API 监测系统摄像头是否被进程占用：枚举 CMIO 设备并读取
+/// DeviceIsRunningSomewhere（任一 App 打开摄像头即为 true，如 FaceTime/会议软件）。
+/// 只读设备运行标志、不采集画面，无需相机使用权限；官方 App 的相机联动同源（CMIO）。
+/// CoreMediaIO 查询所需常量（部分 CMIO 常量在 Swift 中被导入为 Int 或未导出，
+/// 为避免桥接差异直接按头文件定义 FourCC：kCMIOObjectSystemObject = 1，
+/// kCMIOHardwarePropertyDevices = 'dev#'，kCMIODevicePropertyDeviceIsRunningSomewhere = 'gone'，
+/// kCMIOObjectPropertyScopeGlobal = 'glob'，kCMIOObjectPropertyElementMain = 0）。
+private enum CMIOCameraQuery {
+    static let systemObject = CMIOObjectID(1)
+    static let propertyDevices = CMIOObjectPropertySelector(0x64_65_76_23)          // 'dev#'
+    static let deviceIsRunningSomewhere = CMIOObjectPropertySelector(0x67_6F_6E_65) // 'gone'
+    static let globalScope = CMIOObjectPropertyScope(0x67_6C_6F_62)                 // 'glob'
+    static let elementMain = CMIOObjectPropertyElement(0)
+}
+
+private final class CameraInUseMonitor {
+    private var lastCheckedAt = Date.distantPast
+    private var cachedInUse = false
+
+    /// 2 秒节流返回「是否有摄像头正在被使用」；查询失败时维持上次结果。
+    func isCameraInUse() -> Bool {
+        let now = Date()
+        guard now.timeIntervalSince(lastCheckedAt) >= 2 else { return cachedInUse }
+        lastCheckedAt = now
+        cachedInUse = Self.queryCameraInUse()
+        return cachedInUse
+    }
+
+    private static func queryCameraInUse() -> Bool {
+        var devicesAddress = CMIOObjectPropertyAddress(
+            mSelector: CMIOCameraQuery.propertyDevices,
+            mScope: CMIOCameraQuery.globalScope,
+            mElement: CMIOCameraQuery.elementMain)
+        var size: UInt32 = 0
+        guard CMIOObjectGetPropertyDataSize(CMIOCameraQuery.systemObject,
+                                            &devicesAddress, 0, nil, &size) == noErr,
+              size > 0 else { return false }
+        let count = Int(size) / MemoryLayout<CMIOObjectID>.stride
+        var devices = [CMIOObjectID](repeating: 0, count: count)
+        guard CMIOObjectGetPropertyData(CMIOCameraQuery.systemObject,
+                                        &devicesAddress, 0, nil, size, &size, &devices) == noErr else {
+            return false
+        }
+        var runningAddress = CMIOObjectPropertyAddress(
+            mSelector: CMIOCameraQuery.deviceIsRunningSomewhere,
+            mScope: CMIOCameraQuery.globalScope,
+            mElement: CMIOCameraQuery.elementMain)
+        for device in devices {
+            var running: UInt32 = 0
+            var runningSize = UInt32(MemoryLayout<UInt32>.stride)
+            if CMIOObjectGetPropertyData(device, &runningAddress, 0, nil,
+                                         runningSize, &runningSize, &running) == noErr,
+               running != 0 {
+                return true
+            }
+        }
+        return false
+    }
+}
+
 private func isConsoleSessionLocked() -> Bool {
     guard let session = CGSessionCopyCurrentDictionary() as? [String: Any] else { return true }
     return session["CGSSessionScreenIsLocked"] as? Bool ?? false
@@ -3461,6 +3538,12 @@ if let displayID {
 var wasAsleep = displayID.map { CGDisplayIsAsleep($0) != 0 } ?? false
 var wasConsoleSessionLocked = isConsoleSessionLocked()
 var helperTurnedLampOff = false
+/// 相机视频联动的运行状态：视频模式是否由本联动开启（相机释放时只关自己的，
+/// 不碰用户手动开的视频模式）。
+var cameraAutoVideoActive = false
+/// 视频模式联动写入限速，避免与手动开关/状态回读竞态刷写。
+var lastCameraVideoModeWriteAt = Date.distantPast
+private let cameraMonitor = CameraInUseMonitor()
 /// 入座唤醒显示器的限速时间戳，避免固件反复点亮时不断发唤醒。
 var lastPresenceWakeAt = Date.distantPast
 /// 入座唤醒后一直无人碰键鼠的连续次数；满 2 次判为固件误检。
@@ -3504,6 +3587,7 @@ if !wasAsleep {
 var wasBrightnessFollowEnabled = statusIndicator.isBrightnessFollowEnabled
 var wasDisplayBrightnessLockEnabled = statusIndicator.isDisplayBrightnessLockEnabled
 var wasPowerSyncEnabled = statusIndicator.isPowerSyncEnabled
+var wasCameraVideoLinkEnabled = statusIndicator.isCameraVideoLinkEnabled
 var wasAmbientLinkEnabled = statusIndicator.isAmbientLinkEnabled
 var wasAmbientCloseThreshold = statusIndicator.ambientCloseThreshold
 var brightnessOffset: Int?
@@ -3821,7 +3905,6 @@ private func pollDisplayAndLamp() {
     }
     let sampleCutoff = sampleTime.addingTimeInterval(-10)
     ambientProxySamples.removeAll { $0.0 < sampleCutoff }
-    let sortedAmbientValues = ambientProxySamples.map { $0.1 }.sorted()
     let displayAmbientProxy = recentAmbientMedian()
     if let displayAmbientProxy, lastLoggedAmbientProxy != displayAmbientProxy {
         log("环境响应分数：\(displayAmbientProxy)（\(rawAmbientSource.name)，10 秒中位数）")
@@ -3906,6 +3989,34 @@ private func pollDisplayAndLamp() {
                     log("熄屏同步优先级已压制灯体自动重新点亮")
                 }
                 statusIndicator.update(isAsleep: true, healthy: turnedOff)
+            }
+        }
+    }
+
+    // 相机视频联动（官方 InteractionManager 同款，默认关）：有应用占用摄像头时
+    // 自动开启视频模式（视频会议画面更柔和），释放后关闭。仅在亮屏、灯亮时动作；
+    // 灯灭不处理（电源交给组合策略/熢屏同步）。只关闭「联动开启的」视频模式：
+    // 用户手动开的视频模式在相机释放后保持不动，会议中手动关闭也不会被重新打开。
+    if statusIndicator.isCameraVideoLinkEnabled,
+       displayID != nil, !isAsleep, !statusIndicator.isReadingModeEnabled,
+       lamp.isConnected,
+       Date().timeIntervalSince(lastCameraVideoModeWriteAt) >= 3 {
+        let cameraInUse = cameraMonitor.isCameraInUse()
+        if cameraInUse {
+            if lamp.isPowerOn == true, lamp.isVideoModeEnabled != true, !cameraAutoVideoActive {
+                if lamp.setVideoMode(enabled: true) {
+                    cameraAutoVideoActive = true
+                    lastCameraVideoModeWriteAt = Date()
+                    log("相机开始使用：已自动开启视频模式")
+                }
+            }
+        } else if cameraAutoVideoActive {
+            cameraAutoVideoActive = false
+            if lamp.isPowerOn == true, lamp.isVideoModeEnabled == true {
+                if lamp.setVideoMode(enabled: false) {
+                    lastCameraVideoModeWriteAt = Date()
+                    log("相机已释放：已自动关闭视频模式")
+                }
             }
         }
     }
