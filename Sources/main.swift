@@ -3564,6 +3564,27 @@ private func lampCompensatedAmbient(_ raw: Int?) -> Int? {
     return max(0, Int((Double(raw) - lampContribution).rounded()))
 }
 
+/// 最近 10 秒环境样本的中位数折算值（ambientProxySamples 由轮询持续填充，
+/// 熄屏期间 Studio Display 传感器仍在采样，实测日志持续更新）。无样本返回 nil。
+private func recentAmbientMedian() -> Int? {
+    let values = ambientProxySamples.map { $0.1 }.sorted()
+    guard !values.isEmpty else { return nil }
+    let scale = Double(comboSetting("ambientScalePercent", 208)) / 100.0
+    return Int((Double(values[values.count / 2]) * scale).rounded())
+}
+
+/// 熄屏同步的恢复路径（唤醒/显示器重连/HID 重连）共用的开灯门限：
+/// 环境充足（≥关灯阈值，默认 450 lux）时关灯本就是需求行为，恢复不得翻回亮灯。
+/// 实测 2026-12-06 上午 2200 lux 下唤醒即无条件开灯，且纠偏被面板手动保护期
+/// 让位，灯多亮约 8 分钟。此时灯灭、读数不含灯贡献，无需补偿；读数缺失或阈值
+/// 未标定时按「允许开灯」处理，夜间传感器偶发缺失仍应恢复照明。返回 true = 允许开灯。
+private func shouldRestoreLampAfterWake(_ ambient: Int?) -> Bool {
+    guard let ambient, let close = statusIndicator.ambientCloseThreshold else { return true }
+    guard Double(ambient) >= Double(close) else { return true }
+    log("环境 \(ambient) lux ≥ 充足阈值 \(close)，不恢复开灯")
+    return false
+}
+
 /// 组合策略：入座/离座决定开关，环境光映射亮度，时段为主 + 环境微调决定色温。
 /// 只在「智能组合」开启时接管；熄屏同步与待机仍在其之前生效。
 private func runComboPolicy(isAsleep: Bool, displayAmbientProxy: Int?) {
@@ -3755,9 +3776,16 @@ private func pollDisplayAndLamp() {
             wasAsleep = CGDisplayIsAsleep(displayID) != 0
             log("检测到 Studio Display 已连接：ID=\(displayID)，分辨率=\(CGDisplayPixelsWide(displayID))x\(CGDisplayPixelsHigh(displayID))")
             // 待机期间因未连接而关闭的灯，重新连接后恢复（屏幕已熄时交给熄屏同步处理）。
-            if helperTurnedLampOff, !wasAsleep, statusIndicator.isPowerSyncEnabled, lamp.setPower(on: true) {
-                helperTurnedLampOff = false
-                log("Studio Display 已重新连接，已恢复 iScreenBar 电源")
+            // 恢复与唤醒同口径：白天环境充足时不自动开灯；读数缺失时照旧恢复。
+            if helperTurnedLampOff, !wasAsleep, statusIndicator.isPowerSyncEnabled {
+                if shouldRestoreLampAfterWake(recentAmbientMedian()) {
+                    if lamp.setPower(on: true) {
+                        helperTurnedLampOff = false
+                        log("Studio Display 已重新连接，已恢复 iScreenBar 电源")
+                    }
+                } else {
+                    helperTurnedLampOff = false
+                }
             }
             if !wasAsleep { statusIndicator.restorePresenceAfterScreenWake() }
         } else {
@@ -3794,11 +3822,7 @@ private func pollDisplayAndLamp() {
     let sampleCutoff = sampleTime.addingTimeInterval(-10)
     ambientProxySamples.removeAll { $0.0 < sampleCutoff }
     let sortedAmbientValues = ambientProxySamples.map { $0.1 }.sorted()
-    // 传感器位于屏幕正面，读数低于桌面水平照度；按实测比例（542/317≈1.71）折算为桌面估算照度。
-    let ambientScale = Double(comboSetting("ambientScalePercent", 208)) / 100.0
-    let displayAmbientProxy = sortedAmbientValues.isEmpty
-        ? nil
-        : Int((Double(sortedAmbientValues[sortedAmbientValues.count / 2]) * ambientScale).rounded())
+    let displayAmbientProxy = recentAmbientMedian()
     if let displayAmbientProxy, lastLoggedAmbientProxy != displayAmbientProxy {
         log("环境响应分数：\(displayAmbientProxy)（\(rawAmbientSource.name)，10 秒中位数）")
         lastLoggedAmbientProxy = displayAmbientProxy
@@ -4076,8 +4100,15 @@ private func pollDisplayAndLamp() {
         } else {
             log("检测到 Studio Display 唤醒")
             if helperTurnedLampOff, !ambientTurnedLampOff {
-                let restored = lamp.setPower(on: true)
-                statusIndicator.update(isAsleep: false, healthy: restored)
+                // 恢复开灯前先看环境光（共用门限见 shouldRestoreLampAfterWake）：
+                // 白天环境充足时熄屏前的关灯是需求行为，唤醒不翻回亮灯；
+                // 环境不足或读数缺失时照旧开灯，夜间行为不变。
+                if shouldRestoreLampAfterWake(displayAmbientProxy) {
+                    let restored = lamp.setPower(on: true)
+                    statusIndicator.update(isAsleep: false, healthy: restored)
+                } else {
+                    statusIndicator.update(isAsleep: false, healthy: true)
+                }
                 helperTurnedLampOff = false
             } else {
                 helperTurnedLampOff = false
@@ -4174,7 +4205,10 @@ private func pollDisplayAndLamp() {
                     if isAsleep {
                         helperTurnedLampOff = lamp.setPower(on: false)
                     } else if !ambientTurnedLampOff {
-                        _ = lamp.setPower(on: true)
+                        // HID 重连恢复与唤醒恢复同口径：白天环境充足时不自动开灯。
+                        if shouldRestoreLampAfterWake(displayAmbientProxy) {
+                            _ = lamp.setPower(on: true)
+                        }
                     }
                 }
                 // 断链时被暂停的入座检测：显示唤醒路径的恢复可能先于 HID 重连
