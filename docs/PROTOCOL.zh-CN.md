@@ -78,12 +78,22 @@ payload `[ok, timeIdx, sensIdx]`，如 `[01 00 02]`（成功/离席档位/灵敏
 
 ## 2. IAP 引导模式协议
 
-- 触发：正常模式 cmd 0x25（可复现），或固件自发崩溃（2026-12-05 实例）。
+- 触发：正常模式 cmd 0x25（可复现，会擦除 Bootloader 末扇区启动标志），或固件自发崩溃（2026-12-05 实例）。
+- 协议归属：与**雅特力（ArteryTek）AT32 AN0007《AT32 IAP using the USB HID》**标准协议完全吻合（2026-12-13 经官方 App v1.0.7 arm64 机器码与真机实测确证）。
 - 帧：64 字节无 report-id，`[0x5A, <cmd 0xA0-0xA7>, <参数...>]` 补零；SetReport reportID=0。
-- 响应：`[0x5A, <cmd>, <status>, ...]`；status=0xFF 时为命令结果（data[3]=0x00 ACK，否则 NACK）。
-- 已知命令：0xA0 进入 IAP、0xA1 查询（getAppAddress，设备只回 ACK 不带数据）、**0xA6 跳转到应用固件**（参数 4 字节大端地址）。
-- 0xA2-0xA5/0xA7：擦写/校验类（官方 OTA 流程，含 IntelHexParser 解析固件、CRC 校验），本项目未逆向细节。
-- **恢复命令（实测两次有效）**：`5A A6 08 00 20 00`（跳转 0x08002000 应用区基址），设置不丢。
+- 响应：`[0x5A, <cmd>, <status_hi>, <status_lo>, ...]`；`data[2]==0xFF && data[3]==0x00`（`0xFF00`）为 ACK，其余（如 `0x00FF`）为 NACK。
+- 完整命令表（由官方 App `IAPCommandType` 机器码还原）：
+  - `0xA0`（`enterIAPMode`）：进入 IAP（空 payload）
+  - `0xA1`（`beginDownload`）：开始下载（空 payload，只回 ACK `5A A1 FF 00`）
+  - `0xA2`（`setAddress`）：设置写入地址（4 字节大端地址）
+  - `0xA3`（`sendData`）：发送固件数据分包（2 KB 块，**无镜像严禁发送**）
+  - `0xA4`（`sendEnd`）：下载结束（空 payload，刷出缓存并写回 Bootloader 启动完成标志）
+  - `0xA5`（`crcVerify`）：固件 CRC 校验（4 字节大端地址 + 2 字节大端块数）
+  - `0xA6`（`jumpToApp`）：跳转到应用固件（4 字节大端地址，`waitForResponse = false`）
+  - `0xA7`（`getAppAddress`）：查询/校验 APP 起始地址（4 字节大端地址；2026-12-13 实测发送 `5A A7 08 00 20 00` 返回 `5A A7 FF 00 08 00 40 00`，即**真实应用基址为 `0x08004000`**）
+- **根治卡死与救回实测**：
+  - 仅发 `5A A6 08 00 20 00` 可临时跳回应用固件（设置不丢），但**不写回启动标志**，断电冷启动仍会落回 IAP；
+  - 发送单条 **`5A A4`**（实测返回 `5A A4 FF 00`）可写回启动完成标志，**彻底恢复断电冷启动与全部触摸按键**（详见 [IAP-RECOVERY-RECORD.zh-CN.md](IAP-RECOVERY-RECORD.zh-CN.md)）。
 - 官方 App 在 IAP 模式下仅在 OTA 服务器有新固件时动作；无推送时设备将停留在引导模式（拔插无效）。
 
 ## 3. 官方 App 能力清单（逆向 + 偏好 + 本地化）
