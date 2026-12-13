@@ -3036,6 +3036,7 @@ private final class LampController {
     private var lastStatusHex: String?
     private var lastIAPRecoveryAttempt = Date.distantPast
     private var iapRecoveryAttempts = 0
+    private var lastOfficialAppNotice = Date.distantPast
 
     var isConnected: Bool { device != nil }
 
@@ -3281,18 +3282,43 @@ private final class LampController {
         return product.contains("IAP")
     }
 
+    /// 官方 App 判定：官网版 bundle id 为 com.benq.cr26，App Store 版未知，
+    /// 统一按 com.benq 前缀匹配避免漏检。
+    private func isOfficialBenQAppRunning() -> Bool {
+        // NSWorkspace 实例属性无同名方法遮蔽问题；NSRunningApplication
+        // .runningApplications 在 Swift 中会被解析为方法引用。
+        NSWorkspace.shared.runningApplications.contains { app in
+            !app.isTerminated && app.bundleIdentifier?.hasPrefix("com.benq") == true
+        }
+    }
+
     private func requestIAPFirmwareRecovery(from device: IOHIDDevice) {
+        // 官方 App（com.benq.*，官网版实测为 com.benq.cr26）运行期间可能正在执行
+        // OTA 刷机：官方流程会让灯进入 IAP 模式再逐块写入固件，此时抢发 0xA6
+        // 跳转会中断刷机（2026-12-13 官方 App 测试时的实测踩坑）。官方流程自身
+        // 以 jumpToApp 收尾，灯随后重新枚举为正常模式，由轮询循环的正常挂载
+        // 路径自动恢复控制，无需本 App 额外介入。
+        if isOfficialBenQAppRunning() {
+            let now = Date()
+            if now.timeIntervalSince(lastOfficialAppNotice) >= 60 {
+                lastOfficialAppNotice = now
+                log("检测到官方 App 运行中，暂停 IAP 跳转自愈（防中断 OTA 刷机），完成后自动恢复")
+            }
+            return
+        }
         // 轮询循环每 2 秒重连一次；节流 5 秒，避免对 bootloader 高频重发跳转命令。
         let now = Date()
         guard now.timeIntervalSince(lastIAPRecoveryAttempt) >= 5 else { return }
         lastIAPRecoveryAttempt = now
         iapRecoveryAttempts += 1
 
-        // IAP 引导协议（逆向官方 App 所得）：64 字节无 report-id 输出报文，
-        // 帧头 [0x5A, cmd]，cmd 0xA6 = 跳转到应用固件，参数为 4 字节大端应用区基址
-        // 0x08002000。2026-12-05 实测：跳转后亮度/入座/色温等设置不丢失。
+        // IAP 引导协议（AT32 AN0007，逆向官方 App 所得）：64 字节无 report-id
+        // 输出报文，帧头 [0x5A, cmd]，cmd 0xA6 = 跳转到应用固件，参数为 4 字节
+        // 大端应用区基址 0x08004000（2026-12-13 经 0xA7 只读查询实锤；旧值
+        // 0x08002000 实测也能跳转，系 bootloader 按内部宏配置兜底）。跳转后
+        // 亮度/入座/色温等设置不丢失（2026-12-05/13 两次实测）。
         var report = [UInt8](repeating: 0, count: 64)
-        let jumpCommand: [UInt8] = [0x5A, 0xA6, 0x08, 0x00, 0x20, 0x00]
+        let jumpCommand: [UInt8] = [0x5A, 0xA6, 0x08, 0x00, 0x40, 0x00]
         for (index, byte) in jumpCommand.enumerated() { report[index] = byte }
         let result = report.withUnsafeBytes { bytes in
             IOHIDDeviceSetReport(device, kIOHIDReportTypeOutput, 0,
