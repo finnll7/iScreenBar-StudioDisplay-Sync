@@ -690,7 +690,7 @@ private final class StatusIndicator: NSObject {
     private let presenceDelayPopup = NSPopUpButton(frame: .zero, pullsDown: false)
     private let presenceSensitivityPopup = NSPopUpButton(frame: .zero, pullsDown: false)
     private var presenceDelaySeconds = 180
-    private var presenceSensitivity = 2
+    private var presenceSensitivity = 1
     private let videoModeSwitch = FeatureButton(title: "视频模式", symbol: "video", accentColor: activeControlColor)
     private let cameraLinkSwitch = FeatureButton(title: "相机联动", symbol: "web.camera", accentColor: activeControlColor)
     private let modeButton = NSButton(title: "我的最爱", target: nil, action: nil)
@@ -852,7 +852,7 @@ private final class StatusIndicator: NSObject {
         if !presenceDelayOptions.contains(presenceDelaySeconds) {
             presenceDelaySeconds = 180
         }
-        presenceSensitivity = UserDefaults.standard.object(forKey: "presenceSensitivity") as? Int ?? 2
+        presenceSensitivity = UserDefaults.standard.object(forKey: "presenceSensitivity") as? Int ?? 1
         presenceSensitivity = max(0, min(2, presenceSensitivity))
         NSApplication.shared.setActivationPolicy(.accessory)
         NSApplication.shared.finishLaunching()
@@ -1358,7 +1358,7 @@ private final class StatusIndicator: NSObject {
     }
 
     @objc private func presenceSensitivityChanged() {
-        presenceSensitivity = presenceSensitivityPopup.selectedItem?.tag ?? 2
+        presenceSensitivity = presenceSensitivityPopup.selectedItem?.tag ?? 1
         UserDefaults.standard.set(presenceSensitivity, forKey: "presenceSensitivity")
         log("离席侦测灵敏度设置为 \(presenceSensitivityPopup.titleOfSelectedItem ?? "高")")
         if lamp.isPresenceDetectionEnabled == true {
@@ -1556,12 +1556,18 @@ private final class StatusIndicator: NSObject {
     }
 
     /// 启动后把面板里的离席时间/灵敏度同步给灯体，避免两边参数不一致导致“以为改了但没生效”。
+    /// 入座检测停用中也同步（保持 enable 位不变，仅下发参数）：白天停用期间面板改的
+    /// 参数若不下发，会在夜里重新启用时带着旧值运行（2026-12-20 实例：面板已选中(1)、
+    /// 灯体仍是高(2)，深夜整夜误检）。
     func syncPresenceSettingsIfNeeded() {
         guard !didSyncPresenceSettings, let presenceEnabled = lamp.isPresenceDetectionEnabled else { return }
         didSyncPresenceSettings = true
-        guard presenceEnabled else { return }
-        if lamp.setPresenceDetection(enabled: true, delaySeconds: presenceDelaySeconds, sensitivity: presenceSensitivity) {
-            log("已同步入座检测参数到灯体：离席 \(presenceDelaySeconds) 秒、灵敏度 \(presenceSensitivityLabel(presenceSensitivity))")
+        if lamp.setPresenceDetection(enabled: presenceEnabled, delaySeconds: presenceDelaySeconds, sensitivity: presenceSensitivity) {
+            if presenceEnabled {
+                log("已同步入座检测参数到灯体：离席 \(presenceDelaySeconds) 秒、灵敏度 \(presenceSensitivityLabel(presenceSensitivity))")
+            } else {
+                log("已同步入座检测参数到灯体：离席 \(presenceDelaySeconds) 秒、灵敏度 \(presenceSensitivityLabel(presenceSensitivity))（入座检测当前停用，参数已先行写入）")
+            }
         }
     }
 
@@ -3572,10 +3578,12 @@ var lastCameraVideoModeWriteAt = Date.distantPast
 private let cameraMonitor = CameraInUseMonitor()
 /// 入座唤醒显示器的限速时间戳，避免固件反复点亮时不断发唤醒。
 var lastPresenceWakeAt = Date.distantPast
-/// 入座唤醒后一直无人碰键鼠的连续次数；满 2 次判为固件误检。
+/// 入座唤醒后 Mac 保持锁定、无人解锁的连续次数；满 3 轮判为传感器误检。
 var presenceWakeNoResponse = 0
-/// 入座唤醒的冷却截止时间：误检暂停期内不再自动点亮显示器。
-var presenceWakePausedUntil = Date.distantPast
+/// 传感器误检停用中：入座检测被停用、入座唤醒暂停，直到会话解锁或环境充足（天亮）才恢复。
+/// 2026-12-19 深夜实测：无人在座时传感器整夜误检，806 轮「点灯→唤醒→熄屏→开灯」
+/// 循环；旧的环境光豁免（暗=需求行为）使计数整夜为零，故改用锁定状态判定。
+var presenceFalsePositiveSuspended = false
 /// 上一次观察到的灯体电源状态，用于识别“固件自行点亮”这种入座事件。
 var lastKnownLampPower: Bool?
 /// 最近一次“固件报告有人入座”的时间，短时间内视为有人在座。
@@ -3972,11 +3980,25 @@ private func pollDisplayAndLamp() {
     // 否则白天离座时被停用的入座检测会在熄屏中一直停用，傍晚环境变暗后
     // 回到座位固件不点灯也不唤醒屏幕（实测 2026-12-06 16:56-18:34 全程停用）。
     // 熄屏中启用后固件点灯会由熄屏同步的入座唤醒分支接管并点亮屏幕。
+    // 传感器误检停用期间强制停用，直到解锁或天亮。
     // 待机（无显示器）期间传感器无读数，不在此处写入。
+    if presenceFalsePositiveSuspended {
+        // 恢复条件：会话解锁（真实回座的人会唤醒屏幕并输入密码）或环境充足
+        // （天亮，此时入座检测本就该停用）。解除后交回动态管理重新评估。
+        let unlocked = !isConsoleSessionLocked()
+        let brightEnough = lampCompensatedAmbient(displayAmbientProxy)
+            .map { Double($0) >= Double(statusIndicator.ambientOpenThreshold ?? 400) } ?? false
+        if unlocked || brightEnough {
+            presenceFalsePositiveSuspended = false
+            presenceWakeNoResponse = 0
+            log(unlocked ? "会话已解锁，解除传感器误检停用" : "环境已充足（天亮），解除传感器误检停用")
+        }
+    }
     if displayID != nil,
        Date().timeIntervalSince(lastPresenceToggleAt) >= 30 {
-        let presenceRequested = lampCompensatedAmbient(displayAmbientProxy)
-            .map { Double($0) < Double(statusIndicator.ambientOpenThreshold ?? 400) } ?? true
+        let presenceRequested = presenceFalsePositiveSuspended ? false :
+            (lampCompensatedAmbient(displayAmbientProxy)
+                .map { Double($0) < Double(statusIndicator.ambientOpenThreshold ?? 400) } ?? true)
         if statusIndicator.updateFirmwarePresence(requested: presenceRequested) {
             lastPresenceToggleAt = Date()
         }
@@ -3992,13 +4014,13 @@ private func pollDisplayAndLamp() {
                 let rawIdle = systemIdleSeconds()
                 // 系统偶发返回 NaN/负值，按“刚有活动”处理，与组合策略口径一致。
                 let macIdle = rawIdle.isFinite && rawIdle >= 0 ? rawIdle : 0
-                // 真实键鼠活动立即清掉误检冷却：有人正在用电脑。
+                // 真实键鼠活动立即清掉误检冷却与停用：有人正在用电脑。
                 if macIdle < 5 {
                     presenceWakeNoResponse = 0
-                    presenceWakePausedUntil = .distantPast
+                    presenceFalsePositiveSuspended = false
                 }
                 if Date().timeIntervalSince(lastPresenceWakeAt) > 30,
-                   Date() >= presenceWakePausedUntil {
+                   !presenceFalsePositiveSuspended {
                     // 不再用“Mac 空闲超 2 小时”判固件误检并关灯：整夜离开后的回座
                     // 是真实场景，会被误杀成“灯亮一下又被 App 熄灭、摸键盘才恢复”
                     // （实测：空闲 412 分钟一回座灯即被关）。误检由“连续 2 次唤醒
@@ -4211,24 +4233,22 @@ private func pollDisplayAndLamp() {
     if isAsleep != wasAsleep {
         if isAsleep {
             log("检测到 Studio Display 熄屏")
-            // 评估上一次入座唤醒是否得到键鼠响应：最后一次键鼠时间不晚于唤醒发起时间，
-            // 说明亮屏期间没人碰过电脑。但暗环境下固件点灯是需求行为（环境 < 开灯阈值
-            // 时入座检测常开、人来即亮），人在座但没碰键鼠（看视频/阅读）不应计入
-            // 「无人响应」；只有环境充足时固件点亮才可能是误检（该环境下入座检测本应
-            // 停用）——仅在此场景下计数，连续 2 次暂停入座唤醒 15 分钟。
-            // 实测 2026-12-06 晚间熄屏：人在座未碰键鼠即被计满 2 次暂停，误伤真实回座。
+            // 评估上一次入座唤醒是否得到响应：亮屏期间没人碰键鼠、且控制台会话
+            // 始终保持锁定（真实回座的人会在亮屏后几十秒内解锁或操作），说明固件
+            // 点灯大概率是传感器误检。判定只看锁定状态、不看环境光：看视频时
+            // 屏幕由系统保活亮着，「人在座 + 屏幕亮 + 持续锁定」组合不存在。
+            // 旧的环境光豁免（暗环境=需求行为不计数）正是 2026-12-19 深夜 806 轮
+            // 循环未被拦住的根因。连续 3 轮即停用入座检测直至解锁或天亮。
             let rawIdleNow = systemIdleSeconds()
             if rawIdleNow.isFinite, rawIdleNow >= 0,
-               Date().addingTimeInterval(-rawIdleNow) <= lastPresenceWakeAt {
-                let darkAtWake = (lampCompensatedAmbient(displayAmbientProxy)
-                    ?? 0) < Int(statusIndicator.ambientOpenThreshold ?? 400)
-                if !darkAtWake {
-                    presenceWakeNoResponse += 1
-                    if presenceWakeNoResponse >= 2 {
-                        presenceWakeNoResponse = 0
-                        presenceWakePausedUntil = Date().addingTimeInterval(900)
-                        log("入座唤醒连续 2 次无人响应，15 分钟内暂停入座唤醒")
-                    }
+               Date().addingTimeInterval(-rawIdleNow) <= lastPresenceWakeAt,
+               isConsoleSessionLocked() {
+                presenceWakeNoResponse += 1
+                if presenceWakeNoResponse >= 3 {
+                    presenceWakeNoResponse = 0
+                    presenceFalsePositiveSuspended = true
+                    _ = statusIndicator.updateFirmwarePresence(requested: false)
+                    log("入座唤醒连续 3 轮锁定无人解锁，判定传感器误检：已停用入座检测，解锁或天亮后自动恢复")
                 }
             } else {
                 presenceWakeNoResponse = 0
