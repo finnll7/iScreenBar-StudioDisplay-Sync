@@ -1348,7 +1348,10 @@ private final class StatusIndicator: NSObject {
         presenceDelaySeconds = seconds
         UserDefaults.standard.set(seconds, forKey: "presenceDelaySeconds")
         log("入座检测时间设置为 \(seconds) 秒")
-        if lamp.isPresenceDetectionEnabled == true {
+        // 入座检测停用中也下发（保持面板开关位不变，仅更新参数）：停用窗口期的
+        // 面板改动若不下发，灯体会带着旧参数运行到下次启用（2026-12-20 实例：
+        // 白天改灵敏度未下发，深夜灯体仍是旧档位）。
+        if lamp.isConnected {
             let requested = presenceSwitch.state == .on
             if !lamp.setPresenceDetection(enabled: requested, delaySeconds: seconds, sensitivity: presenceSensitivity) {
                 log("入座检测时间未成功下发到灯具，已保持本地设置")
@@ -1361,8 +1364,10 @@ private final class StatusIndicator: NSObject {
         presenceSensitivity = presenceSensitivityPopup.selectedItem?.tag ?? 1
         UserDefaults.standard.set(presenceSensitivity, forKey: "presenceSensitivity")
         log("离席侦测灵敏度设置为 \(presenceSensitivityPopup.titleOfSelectedItem ?? "高")")
-        if lamp.isPresenceDetectionEnabled == true {
-            if !lamp.setPresenceDetection(enabled: true, delaySeconds: presenceDelaySeconds, sensitivity: presenceSensitivity) {
+        // 同 presenceDelayChanged：停用中也下发，避免面板与灯体脱节。
+        if lamp.isConnected {
+            let requested = presenceSwitch.state == .on
+            if !lamp.setPresenceDetection(enabled: requested, delaySeconds: presenceDelaySeconds, sensitivity: presenceSensitivity) {
                 log("离席侦测灵敏度未成功下发到灯具，已保持本地设置")
             }
             lamp.requestStatus()
@@ -3127,14 +3132,24 @@ private final class LampController {
     }
 
     func setPresenceDetection(enabled: Bool, delaySeconds: Int, sensitivity: Int) -> Bool {
-        let basePayload = [UInt8(enabled ? 1 : 0)]
-        let delayMinutes = UInt8(clamping: delaySeconds / 60)
-        let sensitivityValue = UInt8(clamping: max(0, min(2, sensitivity)))
-        if !sendCommand(0x06, payload: basePayload + [delayMinutes, sensitivityValue]) {
-            if !sendCommand(0x06, payload: basePayload) {
-                return false
+        // 0x06 只处理开关位：参数字节实测不落盘（2026-12-20 对照实验，0x06 带
+        // [enable, 分钟, 灵敏度] 写入后 enable 位生效于 0x20 flags，但 0x24 读回的
+        // 档位不变）。离席/灵敏度档位必须走 0x23 [timeIdx, sensIdx]（官方设置页
+        // 路径，0x24 可读回验证）。timeIdx 仅 0-2（写入 03 被固件忽略），对应面板
+        // 180/300/600 秒三档；60 等旧值夹到档 0。
+        guard sendCommand(0x06, payload: [UInt8(enabled ? 1 : 0)]) else { return false }
+        let timeIdx = UInt8(clamping: delaySeconds / 180 - 1)
+        let sensIdx = UInt8(clamping: max(0, min(2, sensitivity)))
+        if sendCommand(0x23, payload: [timeIdx, sensIdx]) {
+            expectedPresenceSettings = (timeIdx, sensIdx)
+            presenceReadbackRetries = 0
+            // 800ms 后读回 0x24 对账：USB 发送成功不代表固件落盘（0x06 参数
+            // 路径的教训），读回一致才算真正生效。
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
+                self?.requestPresenceSettings()
             }
-            log("入座检测时间参数发送失败，已回退为仅开关命令")
+        } else {
+            log("入座参数下发失败（0x23），灯体档位可能未更新")
         }
         isPresenceDetectionEnabled = enabled
         presenceDetectionDelaySeconds = delaySeconds
@@ -3142,7 +3157,28 @@ private final class LampController {
         return true
     }
 
+    /// 读取灯体入座档位（0x24），响应对账在 input callback 的 0x24 分支处理。
+    @discardableResult
+    func requestPresenceSettings() -> Bool {
+        var report = [UInt8](repeating: 0, count: 33)
+        report[0] = 0x01
+        report[1] = 0xF0
+        report[2] = 0x24
+        report[3] = 0x04
+        report[4] = 0x18
+        return send(report)
+    }
+
+    /// 重发 0x23 档位（对账不符时的重写路径，不重置对账状态）。
+    @discardableResult
+    private func sendPresenceSettings(time: UInt8, sens: UInt8) -> Bool {
+        return sendCommand(0x23, payload: [time, sens])
+    }
+
     private(set) var presenceDetectionDelaySeconds: Int?
+    /// 最近一次 0x23 写入的期望档位（对账用）：0x24 读回不一致时自动重写并复验。
+    private(set) var expectedPresenceSettings: (time: UInt8, sens: UInt8)?
+    private var presenceReadbackRetries = 0
 
     func setVideoMode(enabled: Bool) -> Bool {
         guard sendCommand(0x09, payload: [enabled ? 1 : 0]) else { return false }
@@ -3233,6 +3269,30 @@ private final class LampController {
                     controller.currentTemperature = mainTemperature
                     controller.currentBrightness = Int(report[10])
                     controller.statusRevision += 1
+                } else if report[0] == 0x02, report[1] == 0xE1, report[2] == 0x24,
+                          report[3] == 0x07, reportLength >= 8, report[5] == 0x01 {
+                    // 0x24 入座设置读回：payload [ok, timeIdx, sensIdx]。与最近
+                    // 0x23 写入的期望档位对账：不一致时自动重写并复验（最多两轮），
+                    // 防止「USB 发送成功但固件未落盘」的静默失效。
+                    let timeIdx = report[6]
+                    let sensIdx = report[7]
+                    if let expected = controller.expectedPresenceSettings,
+                       timeIdx != expected.time || sensIdx != expected.sens {
+                        if controller.presenceReadbackRetries < 2 {
+                            controller.presenceReadbackRetries += 1
+                            log("灯体入座档位读回不符（离席档 \(timeIdx)/灵敏度档 \(sensIdx)），已重写并复验")
+                            _ = controller.sendPresenceSettings(time: expected.time, sens: expected.sens)
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
+                                controller.requestPresenceSettings()
+                            }
+                        } else {
+                            log("入座档位重写两轮后仍不符，保留固件当前值（离席档 \(timeIdx)/灵敏度档 \(sensIdx)）")
+                            controller.expectedPresenceSettings = nil
+                        }
+                    } else if controller.expectedPresenceSettings != nil {
+                        log("灯体入座档位已确认：离席档 \(timeIdx)、灵敏度档 \(sensIdx)")
+                        controller.expectedPresenceSettings = nil
+                    }
                 }
             },
             Unmanaged.passUnretained(self).toOpaque()
